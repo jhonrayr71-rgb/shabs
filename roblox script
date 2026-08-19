@@ -1,0 +1,473 @@
+pcall(function() print("STL HUB FREE LOAD") end)
+-- =====================================================================
+-- EARLY BOOT -- runs DURING the loading screen, before game.Loaded.
+-- The main script still gates on game.Loaded below (17k lines assume a
+-- loaded game), but this thread overlaps the loading screen with the
+-- expensive prep the TP needs: the first require() of Synchronizer/Animals/
+-- etc. is the slowest part of the first pet scan, and those replicate while
+-- loading, so warm them now (WaitForChild yields until each streams in).
+-- TP-on-load then fires without paying that cost afterwards.
+--
+-- NOTE: a void-fall guard that anchored the HRP until game.Loaded used to
+-- live here. It was REMOVED -- game.Loaded fires once, so if loading finished
+-- during the character wait, its game.Loaded:Wait() hung forever and left the
+-- character PERMANENTLY ANCHORED (grapple fired but you never moved).
+-- =====================================================================
+do
+    task.spawn(function()
+        pcall(function()
+            local RS = game:GetService("ReplicatedStorage")
+            local pkgs = RS:WaitForChild("Packages", 120)
+            require(pkgs:WaitForChild("Synchronizer", 120))
+            local datas = RS:WaitForChild("Datas", 60)
+            require(datas:WaitForChild("Animals", 60))
+            require(datas:WaitForChild("Mutations", 30))
+            require(datas:WaitForChild("Traits", 30))
+            local utils = RS:WaitForChild("Utils", 30)
+            require(utils:WaitForChild("NumberUtils", 30))
+            pkgs:WaitForChild("Net", 30)   -- remote folder (alias resolver scans this)
+        end)
+    end)
+    -- Safety net: clear a stuck anchor (e.g. left over from the removed guard)
+    -- so re-executing the script always frees the character.
+    task.spawn(function()
+        local Players = game:GetService("Players")
+        local lp = Players.LocalPlayer
+        for _ = 1, 20 do
+            pcall(function()
+                local c = lp and lp.Character
+                local h = c and c:FindFirstChild("HumanoidRootPart")
+                if h and h.Anchored then h.Anchored = false end
+            end)
+            task.wait(0.25)
+        end
+    end)
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+-- LOAD TIMER (temporary): prints how long each phase of the hub's own execution
+-- takes from this point, so we can see where the load time actually goes.
+_G.__LT = os.clock()
+_G.__LMARK = function(name) print(("[LOAD] %-22s %6.2fs"):format(name, os.clock() - _G.__LT)) end
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+UIS = game:GetService("UserInputService")
+RunService = game:GetService("RunService")
+Stats = game:GetService("Stats")
+TweenService = game:GetService("TweenService")
+HttpService = game:GetService("HttpService")
+ReplicatedStorage = game:GetService("ReplicatedStorage")
+Workspace = game:GetService("Workspace")
+Lighting = game:GetService("Lighting")
+TeleportService = game:GetService("TeleportService")
+CoreGui = game:GetService("CoreGui")
+VirtualInputManager = game:GetService("VirtualInputManager")
+
+do
+-- Synchronizer channel-registry discovery (validated/scored version).
+-- The OLD version here did `_xchan = upval9[3] or upval9[1] or upval9` with NO
+-- validation, then cached it forever. When the game update shifted the upvalue
+-- layout it latched the WRONG table permanently, so every XenSyncGet returned
+-- nil and the scanner saw ZERO brainrots for the whole session. It also
+-- identified channels by a .Get method while sProp reads CacheTable, so the
+-- heuristic and the reader disagreed about what a channel even is.
+--
+-- This version SCORES every candidate table by how many entries carry a
+-- CacheTable and only latches on a non-zero score, so a wrong table can never
+-- stick. Probe order: Get upvalue 9 -> slot 3, then a bounded deep scan over
+-- every module function. Diagnostic in _G.XenSyncDiag.
+local _xchan
+local _lastTry, _attempts = 0, 0
+local _deepScans, _lastDeep = 0, 0
+local _mod
+
+local MAX_ATTEMPTS, RETRY_GAP = 40, 0.5
+local BOOT_T0, BOOT_BURST, BOOT_GAP = os.clock(), 3.0, 0.10
+local MAX_DEEP, DEEP_GAP = 3, 1.5
+
+local function _retryGap()
+    if (os.clock() - BOOT_T0) < BOOT_BURST then return BOOT_GAP end
+    return RETRY_GAP
+end
+
+-- A channel is a table with a CacheTable. Count them; the table holding the
+-- most is the registry.
+local function _channelCount(t)
+    if type(t) ~= "table" then return 0 end
+    local ok, hits = pcall(function()
+        local h, n = 0, 0
+        for _, v in next, t do
+            n = n + 1
+            if type(v) == "table" and type(rawget(v, "CacheTable")) == "table" then
+                h = h + 1
+            end
+            if n >= 200 then break end
+        end
+        return h
+    end)
+    return (ok and hits) or 0
+end
+
+local function _module()
+    if _mod then return _mod end
+    local ok, m = pcall(function()
+        return require(game:GetService("ReplicatedStorage").Packages.Synchronizer)
+    end)
+    if ok and type(m) == "table" then _mod = m; return _mod end
+    local ok2, m2 = pcall(function()
+        local pkgs = game:GetService("ReplicatedStorage"):FindFirstChild("Packages")
+        local sync = pkgs and pkgs:FindFirstChild("Synchronizer")
+        if not sync then return nil end
+        return require(sync)
+    end)
+    if ok2 and type(m2) == "table" then _mod = m2 end
+    return _mod
+end
+
+local function _probe(mod)
+    local gu = (debug and debug.getupvalue) or getupvalue
+    if type(gu) ~= "function" then return nil, 0, nil end
+    local best, bestN, where = nil, 0, nil
+    local function consider(t, tag)
+        local n = _channelCount(t)
+        if n > bestN then best, bestN, where = t, n, tag end
+    end
+    local ok, up = pcall(gu, mod.Get, 9)
+    if ok and type(up) == "table" then
+        consider(rawget(up, 3), "Get/9/3")
+        if bestN > 0 then return best, bestN, where end
+        consider(up, "Get/9")
+        if bestN > 0 then return best, bestN, where end
+    end
+    return nil, 0, nil
+end
+
+local function _deepScan(mod)
+    local gu = (debug and debug.getupvalue) or getupvalue
+    if type(gu) ~= "function" then return nil, 0, nil end
+    local best, bestN, where = nil, 0, nil
+    local function consider(t, tag)
+        local n = _channelCount(t)
+        if n > bestN then best, bestN, where = t, n, tag end
+    end
+    for fname, fn in next, mod do
+        if type(fn) == "function" then
+            for i = 1, 24 do
+                local o, u = pcall(gu, fn, i)
+                if not o then break end
+                if type(u) == "table" then
+                    consider(u, tostring(fname) .. "/" .. i)
+                    for j = 1, 4 do
+                        consider(rawget(u, j), tostring(fname) .. "/" .. i .. "/" .. j)
+                    end
+                end
+            end
+        end
+    end
+    return best, bestN, where
+end
+
+-- Retry with a fast burst for the first 3s (the registry is often empty at the
+-- moment the script runs), then back off, then give up after MAX_ATTEMPTS so a
+-- game where this genuinely does not exist cannot burn CPU on every lookup.
+local function _chans()
+    if _xchan then return _xchan end
+    if (os.clock() - _lastTry) <= _retryGap() then return nil end
+    _lastTry = os.clock()
+
+    local mod = _module()
+    if not mod or _attempts >= MAX_ATTEMPTS then return nil end
+    _attempts = _attempts + 1
+
+    local found, n, where = _probe(mod)
+    if not found and _deepScans < MAX_DEEP and (os.clock() - _lastDeep) > DEEP_GAP then
+        _lastDeep = os.clock()
+        _deepScans = _deepScans + 1
+        found, n, where = _deepScan(mod)
+    end
+
+    if found then
+        _xchan = found
+        _G.XenSyncDiag = string.format("bypassed via %s - %d channels (attempt %d)",
+            tostring(where), n, _attempts)
+    elseif _attempts >= MAX_ATTEMPTS then
+        _G.XenSyncDiag = "channels NOT found after " .. MAX_ATTEMPTS
+            .. " attempts - plot scanning is disabled"
+    end
+    return _xchan
+end
+
+_G.XenSyncAll=function()return _chans()end
+_G.XenSyncGet=function(idx)
+local t=_chans()
+if not t or idx==nil then return nil end
+local ok,cd=pcall(rawget,t,idx)
+if ok and type(cd)=="table" then return cd end
+local ok2,cd2=pcall(function() return t[idx] end)
+if ok2 and type(cd2)=="table" then return cd2 end
+return nil
+end
+-- Raw channel property read (the BYPASS): never calls channel:Get(key) -- the
+-- hookable/patched surface -- it reads CacheTable directly with rawget, falling
+-- back to plain indexing only for proxy/__index-backed registries.
+_G.sProp=function(ch,key)
+if type(ch)~="table" or key==nil then return nil end
+local ct=rawget(ch,"CacheTable")
+if type(ct)~="table" then
+local okC,c2=pcall(function() return ch.CacheTable end)
+if okC and type(c2)=="table" then ct=c2 end
+end
+if type(ct)~="table" then return nil end
+local v=rawget(ct,key)
+if v~=nil then return v end
+local okV,v2=pcall(function() return ct[key] end)
+if okV then return v2 end
+return nil
+end
+_G._xenRawCT=function(plotName)
+local c=_G.XenSyncGet(plotName)
+if not c then return nil end
+return rawget(c,"CacheTable")
+end
+local _AD,_MD,_TD
+local function _data()
+if _AD then return true end
+local ok=pcall(function()
+local d=game:GetService("ReplicatedStorage"):WaitForChild("Datas")
+_AD=require(d:WaitForChild("Animals"))
+_MD=require(d:WaitForChild("Mutations"))
+_TD=require(d:WaitForChild("Traits"))
+end)
+return ok and _AD~=nil
+end
+_G._xenGen=function(index,mutation,traits)
+if not _data() then return 0 end
+local info=_AD[index]
+if not info or not info.Generation then return 0 end
+local mult=1
+if mutation and mutation~="None" and mutation~="" then
+local m=_MD[mutation]
+if m and m.Modifier then mult=mult+m.Modifier end
+end
+if type(traits)=="table" then
+for _,tr in ipairs(traits)do
+local t=_TD[tr]
+if t and t.MultiplierModifier then mult=mult+t.MultiplierModifier end
+end
+end
+return info.Generation*mult
+end
+_G._xenAnimShim=setmetatable({GetGeneration=function(_,index,mutation,traits)return _G._xenGen(index,mutation,traits)end},{
+__index=function(_,k)
+local ok,real=pcall(function()return require(game:GetService("ReplicatedStorage"):WaitForChild("Shared"):WaitForChild("Animals"))end)
+if ok and type(real)=="table" then return rawget(real,k) end
+return nil
+end})
+_G.SXE_GetPlotChannel=function(plotName)return _G.XenSyncGet(plotName)end
+_G.SXE_GetAllPlots=function()return _G.XenSyncAll() or {} end
+_G.SXE_GetPlotAnimalList=function(plotName)
+local ct=_G._xenRawCT(plotName)
+local al=ct and ct.AnimalList
+return type(al)=="table" and al or nil
+end
+end
+
+-- EARLY DATA FORCE-LOAD (overlaps the ENTIRE rest of the hub's load) -----------
+-- The TP can't fire until plot data has replicated to you. Instead of waiting for
+-- that lazily during the first scan, start hammering every plot channel the instant
+-- the sync accessors exist -- while the UI and everything else is still building --
+-- so by the time the TP engine is ready the data is already cached and TP fires
+-- immediately. Uses the game's own :Get() (forces a fetch if the channel lazy-loads)
+-- then verifies via sProp, and drops each channel once its data is present so the
+-- cost is bounded and it can't spin forever.
+task.spawn(function()
+    local WS = game:GetService("Workspace")
+    local plots
+    local t0 = os.clock()
+    repeat
+        plots = WS:FindFirstChild("Plots")
+        if not plots then task.wait(0.05) end
+    until plots or (os.clock() - t0) > 25
+    if not plots then return end
+    local done, warmT0 = {}, os.clock()
+    while (os.clock() - warmT0) < 15 do
+        local kids = plots:GetChildren()
+        local pending = false
+        for _, plot in ipairs(kids) do
+            if not done[plot.Name] then
+                -- por Order ("PlotN"), com o UUID de reserva. Usando so o
+                -- UUID este pre-aquecimento falhava em TODAS as bases e
+                -- girava os 15s inteiros sem aquecer nada -- os dados so
+                -- chegavam depois, no scan comum, e por isso demorava.
+                local ch
+                if _G.XenSyncGet then
+                    local ord; pcall(function() ord = plot:GetAttribute("Order") end)
+                    if ord ~= nil then ch = _G.XenSyncGet("Plot" .. tostring(ord)) end
+                    if not ch then ch = _G.XenSyncGet(plot.Name) end
+                end
+                if ch then
+                    pcall(function() if ch.Get then ch:Get("AnimalList"); ch:Get("Owner") end end)
+                    local al = _G.sProp and _G.sProp(ch, "AnimalList")
+                    if al ~= nil then done[plot.Name] = true else pending = true end
+                else
+                    pending = true
+                end
+            end
+        end
+        if not pending and #kids > 0 then break end
+        task.wait(0.05)
+    end
+    if _G.__LMARK then _G.__LMARK("plot data force-loaded") end
+end)
+
+-- EARLY STREAM-IN (forces the brainrot plots to load so the scan sees them fast) --
+-- If the game uses StreamingEnabled, distant plots' brainrot models aren't loaded on
+-- join, so getPetPosition() can't find them and the scan skips those plots until they
+-- stream in on their own. RequestStreamAroundAsync tells the server to stream each
+-- plot area in NOW. No-op (returns instantly) if the game doesn't use streaming --
+-- which also confirms whether streaming was ever the bottleneck.
+task.spawn(function()
+    local Players = game:GetService("Players")
+    local WS = game:GetService("Workspace")
+    local lp = Players.LocalPlayer
+    if not WS.StreamingEnabled then
+        if _G.__LMARK then _G.__LMARK("stream-in skipped (no StreamingEnabled)") end
+        return
+    end
+    local plots
+    local t0 = os.clock()
+    repeat plots = WS:FindFirstChild("Plots"); if not plots then task.wait(0.1) end
+    until plots or (os.clock() - t0) > 25
+    if not plots then return end
+    local function plotPos(plot)
+        local okp, pv = pcall(function() return plot:GetPivot().Position end)
+        if okp and pv and pv.Magnitude > 1 then return pv end
+        if plot.PrimaryPart then return plot.PrimaryPart.Position end
+        local bp = plot:FindFirstChildWhichIsA("BasePart", true)
+        return bp and bp.Position or nil
+    end
+    local pending = 0
+    for _, plot in ipairs(plots:GetChildren()) do
+        local pos = plotPos(plot)
+        if pos then
+            pending = pending + 1
+            task.spawn(function()
+                pcall(function() lp:RequestStreamAroundAsync(pos) end)
+                pending = pending - 1
+            end)
+        end
+    end
+    local sw = os.clock()
+    while pending > 0 and os.clock() - sw < 10 do task.wait(0.05) end
+    if _G.__LMARK then _G.__LMARK("plots stream-in requested") end
+end)
+
+do
+  if not _G.__SXENetBuilt then
+    _G.__SXENetBuilt = true
+    local netFolder = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Net")
+    local getupvalues = debug.getupvalues or getupvalues
+    local getinfo = debug.getinfo or getinfo
+
+    local F1, F2, secret
+
+    local function isGuid(s)
+        return type(s) == "string" and #s == 36
+            and s:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+    end
+
+    local _bufFromString = buffer.fromstring or function(s)
+        local b = buffer.create(#s)
+        buffer.writestring(b, 0, s)
+        return b
+    end
+
+    local _lastBuild, _buildFails = 0, 0
+    local function build()
+        if F1 and secret then return true end
+        -- getgc(true) below walks the ENTIRE Lua heap -- extremely heavy. If a
+        -- recent attempt already failed (e.g. the game update broke the hashing-
+        -- function detection), skip re-scanning so repeated resolves can't run it
+        -- on a loop and tank FPS periodically. Retry at most once every 15s, and
+        -- give up entirely after 4 fails (it's broken this session -- the grapple
+        -- and clone use the hook-free alias resolver instead, so this isn't needed).
+        if _buildFails >= 4 then return false end
+        if (os.clock() - _lastBuild) < 15 then return false end
+        _lastBuild = os.clock()
+        _buildFails = _buildFails + 1   -- counted as a fail; on success F1/secret set + short-circuit above
+        local jobId = game.JobId
+        local a, b
+        local cands, seen = {}, {}
+        local _srcMatches = 0
+        local _srcSamples = {}
+        local _cloneFn = clonefunction or function(f) return f end
+        if not getgc then
+            warn("[SXE Net] build() FAILED - getgc not available")
+            return false
+        end
+        for _, v in getgc(true) do
+            if typeof(v) == "function" then
+                local ok, info = pcall(getinfo, v)
+                if ok and info and info.source then
+                    local src = info.source
+                    local matched = (src == "=ReplicatedStorage.Packages.Net.Net")
+                        or (src:find("ReplicatedStorage", 1, true) and src:find("Net", 1, true))
+                    if matched then
+                        _srcMatches = _srcMatches + 1
+                        if #_srcSamples < 5 then _srcSamples[#_srcSamples + 1] = src end
+                        local ok2, ups = pcall(getupvalues, v)
+                        if ok2 and ups then
+                            for _, up in pairs(ups) do
+                                if type(up) == "table" then
+                                    local x, y, z = rawget(up, 1), rawget(up, 2), rawget(up, 3)
+                                    if not a and type(x) == "function" and type(y) == "function" and type(z) == "string" then
+                                        a, b = _cloneFn(x), _cloneFn(y)
+                                    end
+                                    for _, e in pairs(up) do
+                                        if isGuid(e) and e ~= jobId and not seen[e] then seen[e] = true; cands[#cands + 1] = e end
+                                    end
+                                elseif isGuid(up) and up ~= jobId and not seen[up] then
+                                    seen[up] = true; cands[#cands + 1] = up
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not a then
+            warn("[SXE Net] build() FAILED - no hashing functions found.")
+            warn("[SXE Net] Source matches:", _srcMatches, "Samples:", table.concat(_srcSamples, ", "))
+            pcall(function()
+                local children = netFolder:GetChildren()
+                warn("[SXE Net] Net folder has", #children, "children. First few:")
+                for i = 1, math.min(5, #children) do
+                    warn("[SXE Net]   ", children[i].Name)
+                end
+            end)
+            return false
+        end
+        F1, F2 = a, b
+        local cipher = F2("UseItem", jobId)
+        if #cands == 1 then secret = cands[1]; print("[SXE Net] build() OK (single candidate)"); return true end
+        for _, sec in ipairs(cands) do
+            local ok, h = pcall(function() return F1(_bufFromString(cipher), _bufFromString(sec .. jobId)) end)
+            if ok and type(h) == "string" and netFolder:FindFirstChild("RE/" .. h) then secret = sec; print("[SXE Net] build() OK (multi candidate, resolved)"); return true end
+        end
+        warn("[SXE Net] build() FAILED - found", #cands, "GUID candidates but none resolved a valid remote.")
+        pcall(function()
+            local children = netFolder:GetChildren()
+            warn("[SXE Net] Net folder has", #children, "children. First few:")
+            for i = 1, math.min(5, #children) do
+                warn("[SXE Net]   ", children[i].Name)
+            end
+        end)
+        return false
+    end
+
+    local _resolveWarned = {}
+    local function resolve(prefix, name)
+        -- 1) Try unhashed direct lookup first (game update exposed many remotes)
+        local direct = netFolder:FindFirstChi
